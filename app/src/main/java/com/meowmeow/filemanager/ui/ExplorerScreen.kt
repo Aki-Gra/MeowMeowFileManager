@@ -107,6 +107,11 @@ fun ExplorerScreen(
     onSort: (SortMode) -> Unit,
     onCreateFolder: (String) -> Unit,
     onRename: (FileEntry, String) -> Unit,
+    onSearchRename: (FileEntry, String) -> Unit,
+    onSearchDelete: (FileEntry) -> Unit,
+    onSearchCopy: (FileEntry) -> Unit,
+    onSearchBulkToggle: (FileEntry) -> Unit,
+    onSearchBulkSelectAll: (List<FileEntry>) -> Unit,
     onDelete: (FileEntry) -> Unit,
     onCopy: (FileEntry) -> Unit,
     copyState: CopyUiState,
@@ -144,6 +149,8 @@ fun ExplorerScreen(
     var creating by rememberSaveable { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<FileEntry?>(null) }
     var deleteTarget by remember { mutableStateOf<FileEntry?>(null) }
+    var renameFromSearch by remember { mutableStateOf(false) }
+    var deleteFromSearch by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val modePrefs = remember(context) {
         context.applicationContext.getSharedPreferences(
@@ -180,7 +187,11 @@ fun ExplorerScreen(
     LaunchedEffect(searchState.isRunning, searchState.finished) {
         if (searchState.isRunning || searchState.finished) searchVisible = true
     }
-    // A selection belongs to exactly one source folder.
+    val showingSearch = searchVisible && bulkState.stage != BulkStage.DESTINATION && copyState.sourceName == null
+    LaunchedEffect(searchOutdated) {
+        if (searchOutdated && showingSearch) onBulkLeave()
+    }
+    // Clear active selection when the browsing context changes.
     LaunchedEffect(state.path, usingDevice) {
         onBulkLeave()
     }
@@ -189,11 +200,11 @@ fun ExplorerScreen(
         bulkState.stage == BulkStage.DESTINATION || state.path.size > 1, onBack = {
         when {
             bulkState.stage == BulkStage.RESULTS -> onBulkDiscard()
-            searchVisible -> {
+            bulkState.stage == BulkStage.SELECTING -> onBulkDiscard()
+            showingSearch -> {
                 searchVisible = false
                 onCancelSearch()
             }
-            bulkState.stage == BulkStage.SELECTING -> onBulkDiscard()
             bulkState.stage == BulkStage.DESTINATION && state.path.size <= 1 -> onBulkDiscard()
             else -> onNavigateUp()
         }
@@ -295,7 +306,7 @@ fun ExplorerScreen(
                                 contentDescription = if (searchVisible) "Close search" else "Search files")
                         }
                     }
-                    if (state.hasRoot && !searchVisible &&
+                    if (state.hasRoot && copyState.sourceName == null && (!showingSearch || (searchState.finished && !searchOutdated)) &&
                         (bulkState.stage == BulkStage.OFF || bulkState.stage == BulkStage.SELECTING)) {
                         IconButton(
                             onClick = {
@@ -354,182 +365,215 @@ fun ExplorerScreen(
         }
     ) { innerPadding ->
         when {
-            searchVisible && state.hasRoot -> {
-                Column(
-                    modifier = Modifier.fillMaxSize().padding(innerPadding)
-                        .padding(horizontal = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            showingSearch && state.hasRoot -> {
+                // Use one scroll surface so search controls don't pin results into a small viewport.
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize().padding(innerPadding),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 100.dp)
                 ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it; onCancelSearch() },
-                        label = { Text("Name contains (optional)") },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Box {
-                            AssistChip(
-                                onClick = { typeMenu = true },
-                                label = { Text(searchKind.label) }
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it; onBulkLeave(); onCancelSearch() },
+                                enabled = bulkState.stage == BulkStage.OFF,
+                                label = { Text("Name contains (optional)") },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true
                             )
-                            DropdownMenu(
-                                expanded = typeMenu,
-                                onDismissRequest = { typeMenu = false }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                FileKind.entries.forEach { type ->
-                                    DropdownMenuItem(
-                                        text = { Text(type.label) },
-                                        onClick = {
-                                            searchKind = type
-                                            typeMenu = false
-                                            onCancelSearch()
-                                        }
+                                Box {
+                                    AssistChip(
+                                        onClick = { typeMenu = true },
+                                        enabled = bulkState.stage == BulkStage.OFF,
+                                        label = { Text(searchKind.label) }
                                     )
+                                    DropdownMenu(
+                                        expanded = typeMenu,
+                                        onDismissRequest = { typeMenu = false }
+                                    ) {
+                                        FileKind.entries.forEach { type ->
+                                            DropdownMenuItem(
+                                                text = { Text(type.label) },
+                                                onClick = {
+                                                    searchKind = type
+                                                    typeMenu = false
+                                                    onCancelSearch()
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    Text("Search location", style = MaterialTheme.typography.labelMedium)
-                    Box {
-                        AssistChip(
-                            onClick = { scopeMenu = true },
-                            label = {
-                                Text(
-                                    when (searchScope) {
-                                        SearchScope.CURRENT_FOLDER -> "Current folder only"
-                                        SearchScope.CURRENT_AND_SUBFOLDERS -> "Current folder + subfolders"
-                                        SearchScope.ROOT_AND_SUBFOLDERS ->
-                                            if (usingDevice) "Device storage root + subfolders"
-                                            else "Selected folder root + subfolders"
-                                    }
-                                )
-                            }
-                        )
-                        DropdownMenu(
-                            expanded = scopeMenu,
-                            onDismissRequest = { scopeMenu = false }
-                        ) {
-                            SearchScope.entries.forEach { scope ->
-                                DropdownMenuItem(
-                                    text = {
+                            Text("Search location", style = MaterialTheme.typography.labelMedium)
+                            Box {
+                                AssistChip(
+                                    onClick = { scopeMenu = true },
+                                    enabled = bulkState.stage == BulkStage.OFF,
+                                    label = {
                                         Text(
-                                            when (scope) {
+                                            when (searchScope) {
                                                 SearchScope.CURRENT_FOLDER -> "Current folder only"
-                                                SearchScope.CURRENT_AND_SUBFOLDERS ->
-                                                    "Current folder + subfolders"
+                                                SearchScope.CURRENT_AND_SUBFOLDERS -> "Current folder + subfolders"
                                                 SearchScope.ROOT_AND_SUBFOLDERS ->
                                                     if (usingDevice) "Device storage root + subfolders"
                                                     else "Selected folder root + subfolders"
                                             }
                                         )
-                                    },
-                                    onClick = {
-                                        scopeMenu = false
-                                        searchScope = scope
-                                        onCancelSearch()
                                     }
                                 )
+                                DropdownMenu(
+                                    expanded = scopeMenu,
+                                    onDismissRequest = { scopeMenu = false }
+                                ) {
+                                    SearchScope.entries.forEach { scope ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    when (scope) {
+                                                        SearchScope.CURRENT_FOLDER -> "Current folder only"
+                                                        SearchScope.CURRENT_AND_SUBFOLDERS ->
+                                                            "Current folder + subfolders"
+                                                        SearchScope.ROOT_AND_SUBFOLDERS ->
+                                                            if (usingDevice) "Device storage root + subfolders"
+                                                            else "Selected folder root + subfolders"
+                                                    }
+                                                )
+                                            },
+                                            onClick = {
+                                                scopeMenu = false
+                                                searchScope = scope
+                                                onCancelSearch()
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                            Text(
+                                when (searchScope) {
+                                    SearchScope.CURRENT_FOLDER ->
+                                        "Search just the folder you're viewing."
+                                    SearchScope.CURRENT_AND_SUBFOLDERS ->
+                                        "Search this folder and all accessible folders inside it."
+                                    SearchScope.ROOT_AND_SUBFOLDERS ->
+                                        if (usingDevice)
+                                            "Search from the device storage root, including accessible subfolders."
+                                        else "Search from the folder you selected in Android's picker, including its subfolders."
+                                },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Button(
+                                    enabled = !searchState.isRunning && bulkState.stage == BulkStage.OFF,
+                                    onClick = { onSearch(searchQuery, searchKind, searchScope) }
+                                ) { Text("Find files") }
+                                if (searchState.isRunning) {
+                                    TextButton(onClick = onCancelSearch) { Text("Cancel scan") }
+                                }
+                            }
+                            if (searchState.isRunning) {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                            }
+                            if (searchState.isRunning || searchState.finished) {
+                                Text(
+                                    if (searchState.isRunning)
+                                        "Scanning: ${searchState.entriesVisited} items / ${searchState.foldersVisited} folders"
+                                    else "${searchState.hits.size} matches in ${searchState.entriesVisited} items",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                            if (searchState.truncated || searchState.unreadableFolders > 0) {
+                                Text(
+                                    buildString {
+                                        if (searchState.truncated) append("Result/scan limit reached. Results are incomplete. ")
+                                        if (searchState.unreadableFolders > 0)
+                                            append("${searchState.unreadableFolders} folders were unreadable.")
+                                    },
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            searchState.notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                            if (searchOutdated) {
+                                Text("Files changed since this search. Results may be outdated. Scan again.",
+                                    color = MaterialTheme.colorScheme.error)
+                            }
+                            if (searchState.finished && searchState.hits.isEmpty()) {
+                                Text(
+                                    if (searchState.truncated || searchState.unreadableFolders > 0)
+                                        "No matches in the folders scanned."
+                                    else "No matching files found.",
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                            if (bulkState.stage == BulkStage.SELECTING) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    TextButton(onClick = { onSearchBulkSelectAll(searchState.hits.map { it.entry }) }) { Text("Select all") }
+                                    TextButton(onClick = onBulkClear) { Text("Deselect all") }
+                                }
                             }
                         }
                     }
-                    Text(
-                        when (searchScope) {
-                            SearchScope.CURRENT_FOLDER ->
-                                "Search just the folder you're viewing."
-                            SearchScope.CURRENT_AND_SUBFOLDERS ->
-                                "Search this folder and all accessible folders inside it."
-                            SearchScope.ROOT_AND_SUBFOLDERS ->
-                                if (usingDevice)
-                                    "Search from the device storage root, including accessible subfolders."
-                                else "Search from the folder you selected in Android's picker, including its subfolders."
-                        },
-                        style = MaterialTheme.typography.bodySmall
-                    )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Button(
-                            enabled = !searchState.isRunning,
-                            onClick = { onSearch(searchQuery, searchKind, searchScope) }
-                        ) { Text("Find files") }
-                        if (searchState.isRunning) {
-                            TextButton(onClick = onCancelSearch) { Text("Cancel scan") }
-                        }
-                    }
-                    if (searchState.isRunning) {
-                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                    }
-                    if (searchState.isRunning || searchState.finished) {
-                        Text(
-                            if (searchState.isRunning)
-                                "Scanning: ${searchState.entriesVisited} items / ${searchState.foldersVisited} folders"
-                            else "${searchState.hits.size} matches in ${searchState.entriesVisited} items",
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    }
-                    if (searchState.truncated || searchState.unreadableFolders > 0) {
-                        Text(
-                            buildString {
-                                if (searchState.truncated) append("Result/scan limit reached. Results are incomplete. ")
-                                if (searchState.unreadableFolders > 0)
-                                    append("${searchState.unreadableFolders} folders were unreadable.")
+                    items(searchState.hits, key = { it.entry.id }) { hit ->
+                        var menuExpanded by remember { mutableStateOf(false) }
+                        val selecting = bulkState.stage == BulkStage.SELECTING
+                        val actionable = !searchOutdated && searchState.finished
+                        ListItem(
+                            modifier = Modifier.fillMaxWidth().clickable {
+                                if (!actionable) return@clickable
+                                if (selecting) onSearchBulkToggle(hit.entry)
+                                else if (hit.entry.isDirectory) {
+                                    onOpenSearchFolder(hit)
+                                    searchVisible = false
+                                } else onOpenFile(hit.entry, searchState.hits.map { it.entry })
                             },
-                            color = MaterialTheme.colorScheme.error,
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                    searchState.notice?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    if (searchOutdated) {
-                        Text("Files changed since this search. Results may be outdated. Scan again.",
-                            color = MaterialTheme.colorScheme.error)
-                    }
-                    if (searchState.finished && searchState.hits.isEmpty()) {
-                        Text(
-                            if (searchState.truncated || searchState.unreadableFolders > 0)
-                                "No matches in the folders scanned."
-                            else "No matching files found.",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    }
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(bottom = 24.dp)
-                    ) {
-                        items(searchState.hits, key = { it.entry.id }) { hit ->
-                            ListItem(
-                                modifier = Modifier.fillMaxWidth().clickable {
-                                    if (hit.entry.isDirectory) {
-                                        onOpenSearchFolder(hit)
-                                        searchVisible = false
-                                    } else onOpenFile(hit.entry, searchState.hits.map { it.entry })
-                                },
-                                leadingContent = {
-                                    Icon(
-                                        if (hit.entry.isDirectory) Icons.Default.Folder
-                                        else Icons.Default.InsertDriveFile,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary
-                                    )
-                                },
-                                headlineContent = {
-                                    Text(hit.entry.name, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis)
-                                },
-                                supportingContent = {
-                                    Text(
-                                        if (hit.entry.isDirectory) "Folder · ${hit.location}"
-                                        else "${detectFileKind(hit.entry).label} · ${formatSize(hit.entry.sizeBytes)} · ${hit.location}",
-                                        maxLines = 2, overflow = TextOverflow.Ellipsis
-                                    )
+                            leadingContent = {
+                                if (selecting) Checkbox(checked = hit.entry.id in bulkState.selectedIds,
+                                    enabled = actionable, onCheckedChange = { onSearchBulkToggle(hit.entry) })
+                                else Icon(
+                                    if (hit.entry.isDirectory) Icons.Default.Folder
+                                    else Icons.Default.InsertDriveFile,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            headlineContent = {
+                                Text(hit.entry.name, maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis)
+                            },
+                            trailingContent = {
+                                if (actionable && bulkState.stage == BulkStage.OFF) {
+                                    Box {
+                                        IconButton(onClick = { menuExpanded = true }) {
+                                            Icon(Icons.Default.MoreVert, contentDescription = "File actions")
+                                        }
+                                        FileActionsMenu(entry = hit.entry, expanded = menuExpanded,
+                                            onDismiss = { menuExpanded = false },
+                                            onCopy = { onSearchCopy(hit.entry) },
+                                            onShare = { onShare(hit.entry) },
+                                            onRename = { renameFromSearch = true; renameTarget = hit.entry },
+                                            onDelete = { deleteFromSearch = true; deleteTarget = hit.entry })
+                                    }
                                 }
-                            )
-                        }
+                            },
+                            supportingContent = {
+                                Text(
+                                    if (hit.entry.isDirectory) "Folder · ${hit.location}"
+                                    else "${detectFileKind(hit.entry).label} · ${formatSize(hit.entry.sizeBytes)} · ${hit.location}",
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        )
                     }
                 }
             }
@@ -652,8 +696,8 @@ fun ExplorerScreen(
                                 FileRow(
                                     entry = entry,
                                     onOpen = { if (entry.isDirectory) onOpenDirectory(entry) else onOpenFile(entry, state.entries) },
-                                    onRename = { renameTarget = entry },
-                                    onDelete = { deleteTarget = entry },
+                                    onRename = { renameFromSearch = false; renameTarget = entry },
+                                    onDelete = { deleteFromSearch = false; deleteTarget = entry },
                                     onCopy = { onCopy(entry) },
                                     onShare = { onShare(entry) },
                                     selectionMode = bulkState.stage == BulkStage.SELECTING,
@@ -680,8 +724,8 @@ fun ExplorerScreen(
                                     mode = viewMode,
                                     thumbnails = thumbnailLoader,
                                     onOpen = { if (entry.isDirectory) onOpenDirectory(entry) else onOpenFile(entry, state.entries) },
-                                    onRename = { renameTarget = entry },
-                                    onDelete = { deleteTarget = entry },
+                                    onRename = { renameFromSearch = false; renameTarget = entry },
+                                    onDelete = { deleteFromSearch = false; deleteTarget = entry },
                                     onCopy = { onCopy(entry) },
                                     onShare = { onShare(entry) },
                                     selectionMode = bulkState.stage == BulkStage.SELECTING,
@@ -726,7 +770,7 @@ fun ExplorerScreen(
             initialName = entry.name,
             confirmLabel = "Rename",
             onDismiss = { renameTarget = null },
-            onConfirm = { name -> renameTarget = null; onRename(entry, name) }
+            onConfirm = { name -> renameTarget = null; if (renameFromSearch) onSearchRename(entry, name) else onRename(entry, name) }
         )
     }
     deleteTarget?.let { entry ->
@@ -735,7 +779,7 @@ fun ExplorerScreen(
             title = { Text("Delete ${entry.name}?") },
             text = { Text("This permanently deletes the item. It may not be recoverable.") },
             confirmButton = {
-                TextButton(onClick = { deleteTarget = null; onDelete(entry) }) {
+                TextButton(onClick = { deleteTarget = null; if (deleteFromSearch) onSearchDelete(entry) else onDelete(entry) }) {
                     Text("Delete", color = MaterialTheme.colorScheme.error)
                 }
             },
